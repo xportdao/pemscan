@@ -1,0 +1,23 @@
+# Default to private. Explicitly allow each new source file after review.
+*
+!/Sources/
+!/test/
+!/.gitignore
+!/App.entitlements
+!/Info.plist
+!/README.md
+!/build.sh
+!/Sources/App.swift
+!/Sources/Dashboard.swift
+!/Sources/Details.swift
+!/Sources/Exports.swift
+!/Sources/Mainnet.swift
+!/Sources/Move.swift
+!/Sources/Organizer.swift
+!/Sources/Snapshot.swift
+!/Sources/ValidatorPanel.swift
+!/Sources/Wallet.swift
+!/test/Icon.swift
+!/test/MainnetCheck.swift
+!/test/Preview.swift
+!/test/Tests.swift
