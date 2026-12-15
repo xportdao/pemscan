@@ -21,3 +21,5 @@
 !/test/MainnetCheck.swift
 !/test/Preview.swift
 !/test/Tests.swift
+!/Sources/ReviewSheet.swift
+!/Sources/WalletRoles.swift

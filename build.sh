@@ -12,9 +12,9 @@ test)
     .build/tests
     ;;
 preview)
-    shift
+    if [[ $# -ne 1 ]]; then echo "Preview uses synthetic data only." >&2; exit 2; fi
     "${compiler[@]}" -D TESTING Sources/*.swift test/Preview.swift -o .build/preview
-    .build/preview "$@"
+    .build/preview
     ;;
 build)
     dest=PEMScan.app/Contents

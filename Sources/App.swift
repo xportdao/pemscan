@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum Page: String, CaseIterable {
-    case overview = "Overview", assets = "Assets", history = "Transactions", contracts = "Contracts", issues = "KDA issuance", validator = "Validator", find = "Find PEM"
+    case overview = "Overview", assets = "Assets", history = "Transactions", contracts = "Contracts", issues = "KDA issuer", validator = "Validator", find = "Find PEM"
     var symbol: String {
         switch self {
         case .overview: "square.grid.2x2"
@@ -16,6 +16,11 @@ enum Page: String, CaseIterable {
     }
 }
 
+enum FindMode: String, CaseIterable {
+    case folder = "All PEM files"
+    case address = "By address"
+}
+
 @MainActor
 final class Model: ObservableObject {
     @Published var page: Page = .overview
@@ -27,13 +32,21 @@ final class Model: ObservableObject {
     @Published private(set) var fromMainnet = false
     private var lookup: Task<Void,Never>?
     private var lookupID = UUID()
-    private let client: Mainnet
+    let client: Mainnet
+    @Published var roleFilter: WalletRole?
+    @Published var roleCounts: [String: RoleCounts] = [:]
+    @Published var manualRoles: [String: Set<WalletRole>] = [:]
+    @Published var roleProgress: (done: Int, total: Int)?
+    @Published var roleNotice: String?
+    var roleTask: Task<Void, Never>?
+    var roleGeneration = UUID()
 
     private let settings: UserDefaults?
     init(client: Mainnet = Mainnet(), settings: UserDefaults? = nil) {
         self.client = client
         self.settings = settings
-        self.mainnetEnabled = settings?.object(forKey: "mainnetEnabled") as? Bool ?? true
+        self.mainnetEnabled = settings?.bool(forKey: "mainnetEnabled") ?? false
+        self.verifyDuringScan = settings?.object(forKey: "verifyDuringScan") as? Bool ?? true
     }
 
     private func cancelLookup() {
@@ -45,7 +58,9 @@ final class Model: ObservableObject {
     }
 
     func setMainnet(_ enabled: Bool) {
+        if !enabled { stopRoleCheck(); roleNotice = nil }
         mainnetEnabled = enabled
+        review?.detail.setMainnet(enabled)
         settings?.set(enabled, forKey: "mainnetEnabled")
         if enabled && (wallet != nil || publicLookup != nil) { refresh() }
         else { cancelLookup() }
@@ -57,7 +72,13 @@ final class Model: ObservableObject {
         let id = lookupID
         loading = true
         lookup = Task { [weak self, client] in
-            defer { if self?.lookupID == id { self?.loading = false; self?.lookup = nil } }
+            defer {
+                if let self, self.lookupID == id {
+                    self.loading = false
+                    self.lookup = nil
+                    if let data = self.snapshot { self.rememberRoles(data) }
+                }
+            }
             do {
                 let first = try await client.balance(account)
                 guard self?.lookupID == id, !Task.isCancelled else { return }
@@ -91,13 +112,31 @@ final class Model: ObservableObject {
     func waitForLookup() async { await lookup?.value }
     #endif
 
+    @Published private(set) var review: FileReview?
+    @Published private(set) var lastReviewed: UUID?
+    @Published var returnToFile: UUID?
     @Published var destinations: [Destination] = []
     @Published var pending: FileMove?
     @Published var moved: UUID?
     @Published var opened: Match?
-    @Published var query = ""
+    @Published var findMode: FindMode = .folder {
+        didSet { if findMode != oldValue { clearResults() } }
+    }
+    @Published var fileFilter = ""
+    @Published var fileGroup: FileGroup = .all {
+        didSet { if oldValue != fileGroup { roleFilter = nil } }
+    }
+    @Published var verifyDuringScan: Bool {
+        didSet { settings?.set(verifyDuringScan, forKey: "verifyDuringScan") }
+    }
+    @Published var query = "" {
+        didSet {
+            if findMode == .address && normalized != oldValue.trimmingCharacters(in: .whitespacesAndNewlines) {
+                clearResults()
+            }
+        }
+    }
     @Published var result: SearchResult?
-    @Published var count = 0
     @Published var searching = false
     @Published var message: String?
     @Published var copied = false
@@ -123,29 +162,43 @@ final class Model: ObservableObject {
     }
     var normalized: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    func resetSearch() {
+    private func clearResults() {
+        stopRoleCheck()
+        roleFilter = nil
+        roleNotice = nil
+        closeReview()
+        lastReviewed = nil
+        returnToFile = nil
         task?.cancel()
         generation = UUID()
         searching = false
         result = nil
         pending = nil
         moved = nil
+        fileFilter = ""
+        fileGroup = .all
+    }
+    func resetSearch() {
+        clearResults()
         query = ""
     }
     func clear() {
         cancelLookup()
         fromMainnet = false
         resetSearch()
+        roleCounts = [:]
+        manualRoles = [:]
         publicLookup = nil
         wallet = nil
+        findMode = .folder
         destinations = []
         opened = nil
         snapshot = nil
         copied = false
         page = .overview
     }
-    func copyAddress() {
-        guard let address else { return }
+    func copyAddress(_ value: String? = nil) {
+        guard let address = value ?? self.address, Address.valid(address) else { return }
         let paste = NSPasteboard.general
         paste.prepareForNewContents(with: .currentHostOnly)
         paste.setString(address, forType: .string)
@@ -172,8 +225,14 @@ final class Model: ObservableObject {
                 defer { if active { url.stopAccessingSecurityScopedResource() } }
                 switch url.pathExtension.lowercased() {
                 case "pem" where incoming == nil:
-                    guard let key = try PEM.load(url) else { throw ScanError.format }
-                    incoming = Match(url: url, wallet: key)
+                    guard var item = ListedPEM(url: url, scope: url) else { throw ScanError.file }
+                    do {
+                        incoming = try item.inspect()
+                    } catch let problem as ScanError where files.count == 1 {
+                        item.problem = problem
+                        presentReview(item, order: [item.id], position: 0, navigated: false)
+                        return
+                    }
                 case "json":
                     let file = try Export(url)
                     remaining -= file.bytes.count
@@ -192,60 +251,230 @@ final class Model: ObservableObject {
                 if address != data.account.address { resetSearch() }
                 publicLookup = nil
                 snapshot = data
+                rememberRoles(data)
             }
             page = .overview
         } catch { message = (error as? ScanError)?.rawValue ?? ScanError.file.rawValue }
     }
     func show(_ match: Match, automatic: Bool = true) {
-        select(match.wallet)
+        let inResults = result?.files.contains { $0.match?.id == match.id } == true
+        select(match.wallet, keepingResults: inResults)
         opened = match
         if automatic { refresh() }
     }
-    func select(_ key: Wallet) {
+    func select(_ key: Wallet, keepingResults: Bool = false) {
         cancelLookup()
         opened = nil
-        if address != key.address && normalized != key.address { resetSearch() }
+        if !keepingResults && address != key.address && normalized != key.address { resetSearch() }
         if snapshot?.account.address != key.address { snapshot = nil; fromMainnet = false }
         publicLookup = nil
         wallet = key
         copied = false
         page = .overview
     }
+    func checkFile(_ file: ListedPEM) {
+        guard !searching, let index = result?.files.firstIndex(where: { $0.id == file.id }) else { return }
+        guard var current = result?.files[index], current.problem != .changed else { return }
+        let previousID = current.match?.id
+        current.checkLocally(expectedAddress: result?.filterAddress)
+        result?.files[index] = current
+        if let previousID, moved == previousID { moved = current.match?.id }
+        if current.match == nil, let opened, opened.url == file.url || opened.identity == file.identity {
+            updateOpenedFile(opened, replacement: nil)
+        }
+    }
+
+    // Keep the dashboard and its network task independent of the browsing session.
+    struct FileReview {
+        let order: [UUID]
+        let position: Int
+        let item: ListedPEM
+        let detail: Model
+        let navigated: Bool
+    }
+
+    func beginReview(_ item: ListedPEM) {
+        guard !searching, let result else { return }
+        let order = visibleFiles(result).map(\.id)
+        guard let position = order.firstIndex(of: item.id) else { return }
+        loadReview(order: order, position: position, navigated: false)
+    }
+
+    func reviewOpened(_ match: Match) {
+        guard !searching, opened?.id == match.id,
+              var item = ListedPEM(url: match.url, scope: match.scope, match: match) else { return }
+        do {
+            let checked = try item.inspect()
+            guard checked.wallet == match.wallet, checked.revision == match.revision else { throw ScanError.changed }
+        } catch {
+            item.match = nil
+            item.problem = error as? ScanError ?? .file
+        }
+        presentReview(item, order: [item.id], position: 0, navigated: false)
+    }
+
+    func stepReview(_ delta: Int) {
+        guard let review, delta == 1 || delta == -1, pending == nil else { return }
+        loadReview(order: review.order, position: review.position + delta, navigated: true)
+    }
+
+    private func loadReview(order: [UUID], position: Int, navigated: Bool) {
+        guard order.indices.contains(position),
+              let index = result?.files.firstIndex(where: { $0.id == order[position] }),
+              let item = result?.files[index] else { return }
+        // A diagnostics click must never start a lookup, even after an on-disk change.
+        if item.problem == nil { checkFile(item) }
+        guard let checked = result?.files[index] else { return }
+        presentReview(checked, order: order, position: position, navigated: navigated)
+    }
+
+    private func presentReview(_ item: ListedPEM, order: [UUID], position: Int, navigated: Bool) {
+        rememberPreview()
+        let detail: Model
+        if let current = review?.detail, let wallet = item.match?.wallet, current.address == wallet.address {
+            // Different files can contain the same address, including encrypted copies.
+            detail = current
+            detail.wallet = wallet
+        } else {
+            review?.detail.cancelLookup()
+            detail = Model(client: client)
+            detail.setMainnet(mainnetEnabled)
+            if let wallet = item.match?.wallet {
+                detail.select(wallet)
+                if address == wallet.address {
+                    detail.copyData(from: self)
+                    if let lookup { detail.follow(lookup, from: self) }
+                }
+                if mainnetEnabled && !detail.loading && detail.snapshot == nil { detail.refresh() }
+            }
+        }
+        lastReviewed = item.id
+        review = FileReview(order: order, position: position, item: item, detail: detail, navigated: navigated)
+    }
+
+    private func copyData(from dashboard: Model) {
+        guard address == dashboard.address else { return }
+        snapshot = dashboard.snapshot
+        fromMainnet = dashboard.fromMainnet
+        networkNotice = dashboard.networkNotice
+    }
+
+    // An active dashboard request can finish independently if the sheet closes.
+    private func follow(_ request: Task<Void, Never>, from dashboard: Model) {
+        let id = lookupID
+        loading = true
+        lookup = Task { [weak self, weak dashboard] in
+            await request.value
+            guard let self, self.lookupID == id, !Task.isCancelled else { return }
+            if let dashboard { self.copyData(from: dashboard) }
+            self.loading = false
+            self.lookup = nil
+        }
+    }
+
+    func reviewDidMove(_ item: ListedPEM) {
+        guard let review else { return }
+        var order = review.order
+        order[review.position] = item.id
+        lastReviewed = item.id
+        self.review = FileReview(order: order, position: review.position, item: item,
+                                 detail: review.detail, navigated: review.navigated)
+    }
+
+    func updateOpenedFile(_ source: Match, replacement: Match?) {
+        guard let current = opened, current.url == source.url || current.identity == source.identity else { return }
+        if let replacement, current.revision == source.revision, current.wallet == source.wallet {
+            opened = replacement
+            return
+        }
+        // A path reused by a different wallet must never rebind the previous dashboard.
+        cancelLookup()
+        opened = nil
+        wallet = nil
+        snapshot = nil
+        fromMainnet = false
+        copied = false
+    }
+
+    func reviewDidTrash(_ source: Match) {
+        result?.files.removeAll { $0.url == source.url || $0.identity == source.identity }
+        updateOpenedFile(source, replacement: nil)
+        if moved == source.id { moved = nil }
+        lastReviewed = nil
+        closeReview()
+    }
+
+    func closeReview() {
+        guard let review else { return }
+        rememberPreview()
+        review.detail.cancelLookup()
+        if review.navigated, let result {
+            let visible = Set(visibleFiles(result).map(\.id))
+            // Moving a file can remove it from a path-filtered list.
+            returnToFile = review.order.indices.filter { visible.contains(review.order[$0]) }
+                .min { abs($0 - review.position) < abs($1 - review.position) }
+                .map { review.order[$0] }
+        }
+        self.review = nil
+    }
+
     func chooseFolder() {
-        guard Address.valid(normalized) else { message = ScanError.badAddress.rawValue; return }
+        if findMode == .address && !Address.valid(normalized) { message = ScanError.badAddress.rawValue; return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.resolvesAliases = false
-        panel.prompt = "Search folder"
+        panel.prompt = findMode == .folder ? "Scan folder" : "Search folder"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        scan(url)
+        scan(url, matching: findMode == .address ? normalized : nil)
     }
-    func stop() { task?.cancel() }
-    func scan(_ url: URL) {
+    #if TESTING
+    func waitForScan() async { await task?.value }
+    #endif
+    func stop() {
+        guard searching else { return }
         task?.cancel()
-        let id = UUID(), address = normalized
-        generation = id
-        result = nil
-        count = 0
+        // The drive can be blocked in a system call. Keep the last published batch usable.
+        generation = UUID()
+        task = nil
+        result?.currentFolder = nil
+        result?.cancelled = true
+        searching = false
+    }
+    func scan(_ url: URL, matching address: String? = nil) {
+        clearResults()
+        let id = generation
+        let verifyFiles = verifyDuringScan
+        fileGroup = address == nil && verifyFiles ? .verified : .all
+        result = SearchResult(currentFolder: url, folder: url, filterAddress: address)
         searching = true
         task = Task.detached(priority: .userInitiated) { [self] in
             let active = url.startAccessingSecurityScopedResource()
             defer { if active { url.stopAccessingSecurityScopedResource() } }
             do {
-                let found = try Search.run(in: url, address: address) { n in
+                let found = try Search.run(in: url, address: address, verifyFiles: verifyFiles) { batch in
                     Task { @MainActor in
-                        if self.generation == id && self.searching { self.count = n }
+                        guard self.generation == id, self.searching,
+                              batch.visited >= (self.result?.visited ?? 0) else { return }
+                        self.result = batch
                     }
                 }
                 await MainActor.run {
                     guard self.generation == id else { return }
                     self.result = found
+                    self.task = nil
                     self.searching = false
                 }
             } catch {
                 await MainActor.run {
                     guard self.generation == id else { return }
+                    if let count = self.result?.visited, count > 0 {
+                        self.result?.currentFolder = nil
+                        self.result?.cancelled = true
+                    } else {
+                        self.result = nil
+                    }
+                    self.task = nil
                     self.message = (error as? ScanError)?.rawValue ?? ScanError.folder.rawValue
                     self.searching = false
                 }
@@ -272,10 +501,10 @@ final class Delegate: NSObject, NSApplicationDelegate {
         .defaultSize(width: 1180, height: 774)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Open PEM…") { model.openFiles() }.keyboardShortcut("o")
-                Button("Open saved data…") { model.openFiles(jsonOnly: true) }
+                Button("Open PEM…") { model.openFiles() }.keyboardShortcut("o").disabled(model.review != nil)
+                Button("Open saved data…") { model.openFiles(jsonOnly: true) }.disabled(model.review != nil)
                 Button("Refresh Mainnet data") { model.refresh() }.keyboardShortcut("r")
-                    .disabled(!model.mainnetEnabled || model.address == nil || model.loading)
+                    .disabled(model.review != nil || !model.mainnetEnabled || model.address == nil || model.loading)
                 Button("Clear session") { model.clear() }.keyboardShortcut("k")
             }
         }

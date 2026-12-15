@@ -7,7 +7,7 @@ import Foundation
         let address = try PublicAddress(CommandLine.arguments[1])
         let client = Mainnet()
         var data = try await client.balance(address)
-        print("Holdings", data.account.holdings.count, "available KLV", Asset.format(data.account.balance, 6))
+        print("Account response validated")
         var failures = 0
         await withTaskGroup(of: (Mainnet.Section, Mainnet.Result?).self) { group in
             for section in Mainnet.Section.allCases where section != .account {
@@ -20,10 +20,9 @@ import Foundation
                     continue
                 }
                 data = updated
-                print(section.rawValue, result.total, "partial", result.incomplete)
+                print(section.rawValue, result.incomplete ? "partial" : "validated")
             }
         }
-        print("Recent", data.transactions?.count ?? 0, "Issuer", data.issuance, "Deployer", data.deployer)
         if failures != 0 { exit(1) }
     }
 }

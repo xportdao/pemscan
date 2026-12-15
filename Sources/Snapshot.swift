@@ -122,7 +122,10 @@ struct Snapshot: Decodable {
         return Set(all.filter { $0.sender == account.address }.flatMap(\.created)).sorted()
     }
     var coverage: Bool { completeIssuance == true && direct != nil && smartCalls != nil }
-    var issuance: String { !issues.isEmpty ? "Yes" : coverage ? "None found" : "Unknown" }
+    // Only a complete owner registry result establishes the current issuer role.
+    // CreateKDA receipts in issues describe past activity, including factory calls.
+    var currentAssetIDs: [String]? { owned?.map(\.assetId).sorted() }
+    var issuance: String { owned.map { $0.isEmpty ? "No" : "Yes" } ?? "Unknown" }
     var deployer: String { contracts.map { $0.isEmpty ? "No" : "Yes" } ?? "Unknown" }
 
     static func parse(_ bytes: Data) throws -> Snapshot {
@@ -164,8 +167,9 @@ struct Snapshot: Decodable {
             guard c.deployer == address, Address.valid(c.contractAddress),
                   c.deployTxHash.map(hash) ?? true, (0...4102444800).contains(c.timestamp ?? 0) else { throw ScanError.snapshot }
         }
+        var ownedIDs = Set<String>()
         for o in s.owned ?? [] {
-            guard o.ownerAddress == address, safeID(o.assetId) else { throw ScanError.snapshot }
+            guard o.ownerAddress == address, safeID(o.assetId), ownedIDs.insert(o.assetId).inserted else { throw ScanError.snapshot }
         }
         let recent = s.transactions ?? []
         let outgoing = (s.direct ?? []) + (s.smartCalls ?? [])

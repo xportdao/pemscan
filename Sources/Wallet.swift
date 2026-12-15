@@ -3,11 +3,23 @@ import CryptoKit
 import Darwin
 
 enum ScanError: String, Error {
-    case format = "Select a Klever wallet PEM file in koperator format."
-    case mismatch = "The key does not match the address or public key in the PEM file."
+    case format = "Readable file with an unrecognized or incomplete Klever PEM format."
+    case addressMismatch = "The address derived from this key differs from the header. Keep the file."
+    case mismatch = "The embedded public key differs from the key derived from the seed. Keep the file."
+    case empty = "This file is empty."
+    case oversized = "This file exceeds the 8 KiB Klever wallet limit."
+    case certificate = "Certificate PEM"
+    case bundle = "Certificate bundle"
+    case rsa = "RSA private key"
+    case encryptedRSA = "Encrypted RSA private key"
+    case publicKey = "Public key PEM"
+    case otherPrivateKey = "Private key in another format"
+    case encryptedPrivateKey = "Encrypted private key in another format"
+    case mixed = "Multiple PEM types detected. Keep the file for review."
     case file = "Unable to read the local file. Check its permissions, size and type."
     case snapshot = "Invalid Mainnet snapshot. Check the file format, address and export pages."
     case wrongAddress = "This snapshot belongs to a different address. Clear the current session first."
+    case changed = "This file has changed since the scan. Scan the folder again."
     case folder = "Choose an accessible local folder without symbolic links."
     case badAddress = "Check the length and checksum of the klv1 address."
 }
@@ -65,15 +77,25 @@ enum LocalFile {
         return info.volumeIsLocal == true && info.isSymbolicLink != true && info.isUbiquitousItem != true
     }
 
-    static func read(_ url: URL, limit: Int, matching: String? = nil) throws -> Data? {
+    static func read(_ url: URL, limit: Int, matching: String? = nil,
+                     inspectOversize: ((Data) -> ScanError)? = nil) throws -> Data? {
         guard local(url) else { throw ScanError.file }
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw ScanError.file }
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_flags & UInt32(SF_DATALESS) == 0, info.st_size <= limit, info.st_size > 0
-        else { throw ScanError.file }
+              info.st_flags & UInt32(SF_DATALESS) == 0 else { throw ScanError.file }
+        guard info.st_size > 0 else { throw ScanError.empty }
+        if info.st_size > limit {
+            guard let inspectOversize, matching == nil else { throw ScanError.file }
+            var prefix = Data(count: limit)
+            defer { prefix.resetBytes(in: 0..<prefix.count) }
+            let n = prefix.withUnsafeMutableBytes { pread(fd, $0.baseAddress!, limit, 0) }
+            guard n == limit else { throw ScanError.file }
+            // An oversized prefix is only for classification, never for wallet verification.
+            throw inspectOversize(prefix)
+        }
         if let matching {
             let header = Array("-----BEGIN PRIVATE KEY for \(matching)-----".utf8)
             var probe = [UInt8](repeating: 0, count: header.count)
@@ -87,17 +109,47 @@ enum LocalFile {
     }
 }
 
+struct AddressConflict {
+    let header: String
+    let derived: String
+}
+
 enum PEM {
-    static func load(_ url: URL, matching: String? = nil) throws -> Wallet? {
+    static func load(_ url: URL, matching: String? = nil,
+                     conflict: (AddressConflict) -> Void = { _ in }) throws -> Wallet? {
         guard url.pathExtension.lowercased() == "pem",
-              var data = try LocalFile.read(url, limit: 8192, matching: matching) else { return nil }
+              var data = try LocalFile.read(url, limit: 8192, matching: matching, inspectOversize: { prefix in
+                  otherType(prefix) == .bundle ? .bundle : .oversized
+              }) else { return nil }
         defer { data.resetBytes(in: 0..<data.count) }
-        let result = try parse(data)
+        let result = try parse(data, conflict: conflict)
         guard matching == nil || matching == result.address else { return nil }
         return result
     }
 
-    static func parse(_ bytes: Data) throws -> Wallet {
+    // Recognize fixed envelope labels without decoding non-wallet keys or displaying arbitrary bytes.
+    static func otherType(_ bytes: Data) -> ScanError? {
+        let lines = bytes.split { $0 == 10 || $0 == 13 }
+        let labels = lines.filter { $0.starts(with: "-----BEGIN ".utf8) }
+        guard let first = labels.first else { return nil }
+        if labels.count > 1 {
+            return labels.allSatisfy { $0.elementsEqual("-----BEGIN CERTIFICATE-----".utf8) } ? .bundle : .mixed
+        }
+        let encrypted = lines.contains { $0.starts(with: "Proc-Type: 4,ENCRYPTED".utf8) }
+        if first.elementsEqual("-----BEGIN CERTIFICATE-----".utf8) { return .certificate }
+        if first.elementsEqual("-----BEGIN RSA PRIVATE KEY-----".utf8) { return encrypted ? .encryptedRSA : .rsa }
+        if first.elementsEqual("-----BEGIN ENCRYPTED PRIVATE KEY-----".utf8) { return .encryptedPrivateKey }
+        if ["PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY", "DSA PRIVATE KEY"].contains(where: {
+            first.elementsEqual("-----BEGIN \($0)-----".utf8)
+        }) { return encrypted ? .encryptedPrivateKey : .otherPrivateKey }
+        if ["PUBLIC KEY", "RSA PUBLIC KEY"].contains(where: {
+            first.elementsEqual("-----BEGIN \($0)-----".utf8)
+        }) { return .publicKey }
+        return nil
+    }
+
+    static func parse(_ bytes: Data, conflict: (AddressConflict) -> Void = { _ in }) throws -> Wallet {
+        if let other = otherType(bytes) { throw other }
         let lines = bytes.split(whereSeparator: { $0 == 10 || $0 == 13 })
         let prefix = "-----BEGIN PRIVATE KEY for "
         guard bytes.starts(with: prefix.utf8), lines.count >= 3, let first = lines.first, first.count == 94,
@@ -130,7 +182,12 @@ enum PEM {
         for i in raw.indices { raw[i] = try digit(hex[i*2]) << 4 | digit(hex[i*2+1]) }
         let key = try Curve25519.Signing.PrivateKey(rawRepresentation: raw.prefix(32))
         let pub = key.publicKey.rawRepresentation
-        guard Address.encode(pub) == address, raw.count == 32 || raw.suffix(32) == pub else { throw ScanError.mismatch }
+        let derived = Address.encode(pub)
+        guard derived == address else {
+            conflict(AddressConflict(header: address, derived: derived))
+            throw ScanError.addressMismatch
+        }
+        guard raw.count == 32 || raw.suffix(32) == pub else { throw ScanError.mismatch }
         return Wallet(address: address, verified: true)
     }
 }
@@ -140,55 +197,317 @@ struct Match: Identifiable {
     let wallet: Wallet
     let id = UUID()
     let scope: URL
-    let identity: Identity?
+    let revision: FileRevision?
+    var identity: Identity? { revision?.identity }
     init(url: URL, wallet: Wallet, scope: URL? = nil) {
         self.url = url
         self.wallet = wallet
         self.scope = scope ?? url
-        self.identity = Identity(url)
+        self.revision = FileRevision(url)
     }
 }
+// Only public wallet information and local file metadata survive a check.
+struct ListedPEM: Identifiable {
+    let id = UUID()
+    let url: URL
+    let scope: URL
+    let revision: FileRevision
+    var identity: Identity { revision.identity }
+    var match: Match?
+    var problem: ScanError?
+    var conflict: AddressConflict?
+
+    init?(url: URL, scope: URL, match: Match? = nil) {
+        guard let revision = match?.revision ?? FileRevision(url) else { return nil }
+        self.url = url
+        self.scope = scope
+        self.revision = revision
+        self.match = match
+    }
+
+    // Shared by background folder scans, manual checks and revalidation before preview.
+    mutating func checkLocally(expectedAddress: String? = nil) {
+        guard problem != .changed else { return }
+        do {
+            let checked = try inspect()
+            if let expectedAddress, checked.wallet.address != expectedAddress { throw ScanError.changed }
+            if let previous = match, previous.wallet != checked.wallet || previous.revision != checked.revision {
+                throw ScanError.changed
+            }
+            match = checked
+            problem = nil
+        } catch {
+            match = nil
+            problem = (error as? ScanError) ?? .file
+            if problem != .addressMismatch { conflict = nil }
+        }
+    }
+
+    mutating func inspect() throws -> Match {
+        conflict = nil
+        let active = scope.startAccessingSecurityScopedResource()
+        defer { if active { scope.stopAccessingSecurityScopedResource() } }
+        // Retain the original metadata even if a transient read error clears the match.
+        guard FileRevision(url) == revision else { throw ScanError.changed }
+        let wallet: Wallet
+        do {
+            guard let parsed = try PEM.load(url, conflict: { conflict = $0 }) else { throw ScanError.format }
+            wallet = parsed
+        } catch {
+            guard FileRevision(url) == revision else { conflict = nil; throw ScanError.changed }
+            throw error
+        }
+        let checked = Match(url: url, wallet: wallet, scope: scope)
+        guard checked.revision == revision else { throw ScanError.changed }
+        return checked
+    }
+}
+
 struct SearchResult {
+    var visited = 0, directories = 0
+    var currentFolder: URL?
     var checked = 0, skipped = 0
-    var matches: [Match] = []
+    var files: [ListedPEM] = []
     var cancelled = false
+    var folder: URL?
+    var filterAddress: String?
+    var matches: [Match] { files.compactMap(\.match) }
 }
 
 enum Search {
-    static func run(in folder: URL, address: String, progress: (Int) -> Void = { _ in }) throws -> SearchResult {
-        guard Address.valid(address) else { throw ScanError.badAddress }
-        guard LocalFile.local(folder) else { throw ScanError.folder }
-        var inaccessible = 0
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .volumeIsLocalKey, .isUbiquitousItemKey]
-        guard let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: Array(keys),
-            options: [], errorHandler: { _,_ in inaccessible += 1; return true }) else { throw ScanError.folder }
-        var result = SearchResult()
-        for case let url as URL in files {
-            if Task.isCancelled { result.cancelled = true; break }
-            autoreleasepool {
-                guard let meta = try? url.resourceValues(forKeys: keys) else {
-                    result.skipped += 1; files.skipDescendants(); return
-                }
-                // DirectoryEnumerator never descends into symlinks. Calling skipDescendants
-                // on a non-directory can accidentally skip the next real subtree.
-                guard meta.isSymbolicLink != true else { return }
-                if meta.isDirectory == true {
-                    if meta.volumeIsLocal != true || meta.isUbiquitousItem == true || !LocalFile.materialized(url) {
-                        files.skipDescendants(); result.skipped += 1
-                    }
+    static func run(in folder: URL, address: String? = nil, verifyFiles: Bool = true,
+                    progress: (SearchResult) -> Void = { _ in }) throws -> SearchResult {
+        if let address, !Address.valid(address) { throw ScanError.badAddress }
+        guard LocalFile.local(folder), let root = Identity(folder),
+              let nameOffset = MemoryLayout<dirent>.offset(of: \.d_name) else { throw ScanError.folder }
+        var result = SearchResult(folder: folder, filterAddress: address)
+        var stack = [(folder, root)]
+        var nextUpdate: UInt64 = 0
+        func report(_ current: URL, force: Bool = false) {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard force || now >= nextUpdate else { return }
+            nextUpdate = now + 250_000_000
+            result.currentFolder = current
+            progress(result)
+        }
+
+        // Read directory entries first. Fetch full file metadata only for PEM candidates.
+        // Keep one directory descriptor open, even on deeply nested volumes.
+        while !Task.isCancelled, let (directory, expected) = stack.popLast() {
+            report(directory)
+            try autoreleasepool {
+                let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+                guard fd >= 0, let stream = fdopendir(fd) else {
+                    if fd >= 0 { close(fd) }
+                    if directory == folder { throw ScanError.folder }
+                    result.skipped += 1
                     return
                 }
-                guard url.pathExtension.lowercased() == "pem" else { return }
-                result.checked += 1
-                if result.checked % 25 == 0 { progress(result.checked) }
-                do {
-                    if let wallet = try PEM.load(url, matching: address) {
-                        result.matches.append(Match(url: url, wallet: wallet, scope: folder))
+                defer { closedir(stream) }
+                var info = stat()
+                guard fstat(fd, &info) == 0, Identity(info) == expected,
+                      info.st_flags & UInt32(SF_DATALESS) == 0 else {
+                    if directory == folder { throw ScanError.folder }
+                    result.skipped += 1
+                    return
+                }
+                result.directories += 1
+                while !Task.isCancelled {
+                    errno = 0
+                    guard let entry = readdir(stream) else {
+                        if errno != 0 {
+                            if directory == folder { throw ScanError.folder }
+                            result.skipped += 1
+                        }
+                        break
                     }
-                } catch { result.skipped += 1 }
+                    let type = Int32(entry.pointee.d_type)
+                    let length = Int(entry.pointee.d_namlen)
+                    // Darwin returns variable-length records. Only read this record's name.
+                    guard length > 0, nameOffset + length < Int(entry.pointee.d_reclen) else {
+                        result.skipped += 1
+                        continue
+                    }
+                    let bytes = UnsafeRawBufferPointer(start: UnsafeRawPointer(entry).advanced(by: nameOffset), count: length)
+                    if bytes[0] == 46 && (length == 1 || (length == 2 && bytes[1] == 46)) { continue }
+                    result.visited += 1
+                    if result.visited % 128 == 0 { report(directory, force: result.visited == 128) }
+                    guard type == DT_DIR || type == DT_REG || type == DT_UNKNOWN else { continue }
+                    // Avoid allocating a URL or a string for unrelated regular files.
+                    if type == DT_REG && (length <= 4 || bytes[length - 4] != 46) { continue }
+                    guard let name = String(bytes: bytes, encoding: .utf8) else {
+                        result.skipped += 1
+                        continue
+                    }
+                    var child = stat()
+                    if type != DT_REG {
+                        guard fstatat(fd, name, &child, AT_SYMLINK_NOFOLLOW) == 0,
+                              child.st_dev == root.device, child.st_flags & UInt32(SF_DATALESS) == 0 else {
+                            result.skipped += 1
+                            continue
+                        }
+                        if child.st_mode & S_IFMT == S_IFDIR {
+                            let subfolder = directory.appendingPathComponent(name, isDirectory: true)
+                            guard let meta = try? subfolder.resourceValues(forKeys: [.isUbiquitousItemKey]),
+                                  meta.isUbiquitousItem != true else { result.skipped += 1; continue }
+                            stack.append((subfolder, Identity(child)))
+                            continue
+                        }
+                        guard child.st_mode & S_IFMT == S_IFREG else { continue }
+                    }
+                    guard name.lowercased().hasSuffix(".pem") else { continue }
+                    let url = directory.appendingPathComponent(name, isDirectory: false)
+                    guard url.pathExtension.lowercased() == "pem", LocalFile.local(url),
+                          let meta = try? url.resourceValues(forKeys: [.isRegularFileKey]), meta.isRegularFile == true,
+                          var item = ListedPEM(url: url, scope: folder), item.identity.device == root.device
+                    else { result.skipped += 1; continue }
+                    result.checked += 1
+                    if let address {
+                        do {
+                            guard let wallet = try PEM.load(url, matching: address, conflict: { item.conflict = $0 }) else { continue }
+                            let match = Match(url: url, wallet: wallet, scope: folder)
+                            guard item.revision == match.revision else { result.skipped += 1; continue }
+                            item.match = match
+                        } catch ScanError.addressMismatch {
+                            guard item.conflict?.header == address, item.revision == FileRevision(url) else {
+                                result.skipped += 1
+                                continue
+                            }
+                            item.problem = .addressMismatch
+                        } catch { result.skipped += 1; continue }
+                    } else if verifyFiles {
+                        // One bounded local read at a time. No dashboard or Mainnet client here.
+                        autoreleasepool { item.checkLocally() }
+                    }
+                    result.files.append(item)
+                    report(directory, force: result.files.count == 1)
+                }
             }
         }
-        result.skipped += inaccessible
+        result.cancelled = Task.isCancelled
+        result.currentFolder = nil
+        result.files.sort { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending }
         return result
+    }
+}
+
+extension ListedPEM {
+    var displayName: String { String(displayPath(url).split(separator: "/").last ?? "PEM") }
+    var location: String {
+        let parent = displayPath(url.deletingLastPathComponent())
+        let root = displayPath(scope)
+        if parent == root { return "Selected folder" }
+        if parent.hasPrefix(root + "/") { return String(parent.dropFirst(root.count + 1)) }
+        return parent
+    }
+}
+
+extension SearchResult {
+    func filtered(by query: String, group: FileGroup = .all) -> [ListedPEM] {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let subset = group == .all ? files : files.filter { $0.group == group }
+        guard !text.isEmpty else { return subset }
+        return subset.filter {
+            $0.url.path.localizedCaseInsensitiveContains(text) ||
+            $0.match?.wallet.address.localizedCaseInsensitiveContains(text) == true ||
+            $0.conflict?.header.localizedCaseInsensitiveContains(text) == true ||
+            $0.conflict?.derived.localizedCaseInsensitiveContains(text) == true
+        }
+    }
+}
+
+enum FileGroup: String, CaseIterable {
+    case all = "All", verified = "Verified", attention = "Needs review", other = "Other PEMs"
+}
+
+extension ScanError {
+    var otherPEM: Bool {
+        switch self {
+        case .certificate, .bundle, .rsa, .encryptedRSA, .publicKey, .otherPrivateKey, .encryptedPrivateKey: true
+        default: false
+        }
+    }
+    var title: String {
+        switch self {
+        case .addressMismatch: "Address mismatch"
+        case .mismatch: "Public key mismatch"
+        case .file: "Read failed"
+        case .empty: "Empty file"
+        case .changed: "File changed"
+        case .oversized: "Larger than 8 KiB"
+        case .mixed: "Mixed PEM contents"
+        case .format: "Unrecognized format"
+        default: rawValue
+        }
+    }
+}
+
+extension ListedPEM {
+    var group: FileGroup? {
+        if let match { return match.wallet.verified ? .verified : .attention }
+        guard let problem else { return nil }
+        return problem.otherPEM ? .other : .attention
+    }
+
+    private var testDependency: Bool {
+        let parts = url.pathComponents
+        return parts.contains("node_modules") && (parts.contains("test") || parts.contains("tests"))
+    }
+    private var pythonBundle: Bool {
+        problem == .bundle && url.pathComponents.contains("certifi") && url.pathComponents.contains("site-packages")
+    }
+
+    var summary: String {
+        guard let problem else { return "" }
+        let hint: String
+        switch problem {
+        case .addressMismatch: hint = "Header address shown · Keep for review"
+        case .mismatch: hint = "Keep this file and verify your backup"
+        case .file: hint = "Check local access"
+        case .changed: hint = "Scan the folder again"
+        case .empty: hint = "Look for a backup"
+        case .oversized: hint = "Wallet check skipped"
+        default:
+            if problem.otherPEM {
+                if testDependency { hint = "Likely dependency test file" }
+                else if pythonBundle { hint = "Python trust store" }
+                else { hint = "Other PEM format" }
+            } else { hint = "Keep for review" }
+        }
+        return problem.title + " · " + hint
+    }
+
+    var explanation: String {
+        guard let problem else { return "" }
+        switch problem {
+        case .addressMismatch:
+            return "The file is readable. Its key produces a different public address from the one written in the PEM header. This check cannot establish which wallet you intended to use."
+        case .mismatch:
+            return "The file is readable. Its address matches the derived key, but the extra public key stored in the file disagrees. Wallet verification failed."
+        case .bundle:
+            return "Multiple certificate markers were found in the first 8 KiB. PEMScan does not validate these certificates or inspect the rest of a large bundle."
+        case .certificate, .publicKey, .rsa, .encryptedRSA, .otherPrivateKey, .encryptedPrivateKey:
+            return "The file is readable. Its PEM label identifies a different format from a Klever wallet. PEMScan does not validate or decrypt the contents of this format."
+        case .empty: return "The file has zero bytes. There is no key data to verify."
+        case .oversized: return "The file is readable. It exceeds the 8 KiB wallet limit, so only the beginning was inspected. Its contents could still be important."
+        case .format: return "Could not recognize a complete Klever wallet. This may be another format or an incomplete export."
+        default: return problem.rawValue
+        }
+    }
+
+    var guidance: String {
+        guard let problem else { return "" }
+        if problem.otherPEM {
+            if testDependency { return "This path looks like a package’s test directory. Leave the file with the dependency. Removing it individually may break tests." }
+            if pythonBundle { return "This appears to be a certifi trust store. Keep it with the Python environment. Removing it may break HTTPS certificate checks." }
+            return "Keep the file until you know which application uses it. A private key may protect another service or wallet."
+        }
+        switch problem {
+        case .addressMismatch, .mismatch:
+            return "Keep this file. Compare against a trusted backup and the public address you recorded independently. Do not edit the header or send funds based on this check."
+        case .file, .changed:
+            return "Confirm that the drive is connected and the file is available locally. Select its folder again to refresh access."
+        default: return "Keep the original while you check its source and look for a verified backup. An unsuccessful wallet check does not mean a file is safe to delete."
+        }
     }
 }

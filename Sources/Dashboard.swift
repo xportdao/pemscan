@@ -75,6 +75,9 @@ struct Dashboard: View {
                     Text(m.page == .overview ? "Wallet overview" : m.page.rawValue)
                         .font(.system(size: 27, weight: .bold))
                     Spacer()
+                    if m.page != .find, m.result != nil {
+                        Action(title: "Back to files", icon: "arrow.left") { m.page = .find }
+                    }
                     if m.address != nil && m.page != .find {
                         if m.loading {
                             ProgressView().controlSize(.small)
@@ -87,43 +90,53 @@ struct Dashboard: View {
                     }
                     Action(title: "Open PEM", icon: "folder", primary: true) { m.openFiles() }
                 }.padding(.horizontal, 30).padding(.top, 32).padding(.bottom, 23)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        if let notice = m.networkNotice, m.snapshot != nil, m.page != .find {
-                            Label(notice, systemImage: "exclamationmark.triangle").caption()
-                        }
-                        if m.page == .find {
-                            SearchPage(m: m)
-                        } else if m.address == nil {
-                            welcome
-                        } else if m.page == .overview {
-                            hero
-                            if let data = m.snapshot {
-                                stats(data)
-                                HStack(alignment: .top, spacing: 18) {
-                                    AssetList(data: data, more: { m.page = .assets })
-                                    History(data: data, more: { m.page = .history })
+                ScrollViewReader { reader in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            if let notice = m.networkNotice, m.snapshot != nil, m.page != .find {
+                                Label(notice, systemImage: "exclamationmark.triangle").caption()
+                            }
+                            if m.page == .find {
+                                SearchPage(m: m)
+                            } else if m.address == nil {
+                                welcome
+                            } else if m.page == .overview {
+                                hero
+                                if let data = m.snapshot {
+                                    stats(data)
+                                    HStack(alignment: .top, spacing: 18) {
+                                        AssetList(data: data, more: { m.page = .assets })
+                                        History(data: data, more: { m.page = .history })
+                                    }
+                                    stamp(data)
+                                } else { loadState }
+                            } else if let data = m.snapshot {
+                                switch m.page {
+                                case .validator: ValidatorPanel(data: data, loading: m.loading)
+                                case .assets: AssetList(data: data)
+                                case .history: History(data: data)
+                                case .issues, .contracts: Roles(data: data, contracts: m.page == .contracts)
+                                default: EmptyView()
                                 }
                                 stamp(data)
                             } else { loadState }
-                        } else if let data = m.snapshot {
-                            switch m.page {
-                            case .validator: ValidatorPanel(data: data, loading: m.loading)
-                            case .assets: AssetList(data: data)
-                            case .history: History(data: data)
-                            case .issues, .contracts: Roles(data: data, contracts: m.page == .contracts)
-                            default: EmptyView()
-                            }
-                            stamp(data)
-                        } else { loadState }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 30).padding(.bottom, 24)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 30).padding(.bottom, 24)
+                    }
+                    .onChange(of: m.returnToFile) { _, id in
+                        guard let id else { return }
+                        reader.scrollTo(id, anchor: .center)
+                        m.returnToFile = nil
+                    }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.paper)
         }
         .frame(minWidth: 1020, minHeight: 680)
         .font(.system(size: 14)).foregroundStyle(Color.ink)
         .ignoresSafeArea(.container, edges: .top)
+        .sheet(isPresented: Binding(get: { m.review != nil }, set: { if !$0 { m.closeReview() } })) {
+            ReviewSheet(m: m)
+        }
         .alert("PEMScan", isPresented: Binding(get: { m.message != nil }, set: { if !$0 { m.message = nil } })) {
             Button("OK") { m.message = nil }
         } message: { Text(m.message ?? "") }
@@ -133,13 +146,13 @@ struct Dashboard: View {
         let active = p == m.page
         return Button {
             m.page = p
-            if p == .find && m.query.isEmpty { m.query = m.address ?? "" }
+            if p == .find && m.findMode == .address && m.query.isEmpty { m.query = m.address ?? "" }
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: p.symbol).frame(width: 20).font(.system(size: 16))
                 Text(p.rawValue).fontWeight(active ? .semibold : .medium)
                 Spacer()
-                if p == .find && m.searching { ProgressView().controlSize(.small) }
+                if p == .find && (m.searching || m.roleProgress != nil) { ProgressView().controlSize(.small) }
             }.padding(.horizontal, 14).frame(height: 44)
                 .foregroundStyle(active ? Color.honey : Color(rgb: 0xdfcec7))
                 .background(active ? Color.honey.opacity(0.11) : Color.clear, in: RoundedRectangle(cornerRadius: 11))
@@ -156,7 +169,8 @@ struct Dashboard: View {
             Divider().overlay(.white.opacity(0.11)).padding(.vertical, 13)
             nav(.find)
             Spacer()
-            if m.address != nil || m.result != nil || !m.query.isEmpty || m.searching || !m.destinations.isEmpty {
+            if m.address != nil || m.result != nil || !m.query.isEmpty || m.searching || !m.destinations.isEmpty ||
+                !m.roleCounts.isEmpty || !m.manualRoles.isEmpty {
                 Button { m.clear() } label: {
                     Label("Clear session", systemImage: "xmark.circle").foregroundStyle(Color(rgb: 0xdfcec7))
                 }.buttonStyle(.plain).padding(.leading, 12).padding(.bottom, 14)
@@ -197,7 +211,7 @@ struct Dashboard: View {
                 Action(title: "Open PEM", icon: "folder") { m.openFiles() }.padding(.top, 8)
             }.padding(32).frame(maxWidth: .infinity, alignment: .leading).foregroundStyle(.white).background(backdrop)
             HStack(alignment: .top, spacing: 18) {
-                intro("doc.text.magnifyingglass", "Have a public address?", "View a wallet by address or search local folders for a matching PEM file.", "Find PEM") { m.page = .find }
+                intro("doc.text.magnifyingglass", "Find and organize PEM files", "Scan an entire folder without an address, or search for a specific wallet by its public address.", "Find PEM") { m.page = .find }
                 intro("chart.bar.xaxis", "Have saved data?", "Review an existing wallet export offline. You can open it without a PEM file.", "Open saved data") { m.openFiles(jsonOnly: true) }
             }
             Label(m.mainnetEnabled ? "Only the public address is sent to api.mainnet.klever.org. Your PEM stays on this Mac." : "Mainnet lookup is off. Your files stay on this Mac.", systemImage: "lock.shield").caption()
